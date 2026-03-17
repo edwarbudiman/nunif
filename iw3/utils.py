@@ -614,6 +614,10 @@ def bind_single_frame_callback(depth_model, side_model, segment_pts, args):
     src_queue = []
     frame_cpu_offload = depth_model.get_ema_buffer_size() > 1
     use_16bit = VU.pix_fmt_requires_16bit(args.pix_fmt)
+    # When GPU encode is available with NVENC, return raw GPU tensors
+    # to avoid GPU->CPU->GPU roundtrip. The reformatter in process_video
+    # will handle GPU-side conversion via DLPack.
+    gpu_encode = VU.can_gpu_encode() and VU._is_nvenc_codec(args.video_codec)
 
     def _postprocess(depths, flush):
         frames = []
@@ -649,14 +653,20 @@ def bind_single_frame_callback(depth_model, side_model, segment_pts, args):
                     o[0, 0:8, :] = 1.0
 
             for o in out:
-                frames.append(VU.to_frame(o, use_16bit=use_16bit))
+                if gpu_encode:
+                    frames.append(o)  # keep as GPU tensor, reformatter handles conversion
+                else:
+                    frames.append(VU.to_frame(o, use_16bit=use_16bit))
 
         if flush and hasattr(side_model, "flush"):
             left_eye, right_eye = side_model.flush(enable_amp=not args.disable_amp)
             if left_eye is not None:
                 for left, right in zip(left_eye, right_eye):
                     out = postprocess_image(left, right, args)
-                    frames.append(VU.to_frame(out, use_16bit=use_16bit))
+                    if gpu_encode:
+                        frames.append(out)
+                    else:
+                        frames.append(VU.to_frame(out, use_16bit=use_16bit))
 
         return frames
 
@@ -710,6 +720,7 @@ def bind_batch_frame_callback(depth_model, side_model, segment_pts, args):
     src_queue = []
     frame_cpu_offload = depth_model.get_ema_buffer_size() > 1
     use_16bit = VU.pix_fmt_requires_16bit(args.pix_fmt)
+    gpu_encode = VU.can_gpu_encode() and VU._is_nvenc_codec(args.video_codec)
 
     def _postprocess(depth_batch, reset_ema, dequeue_ticket_id, flush, device):
         src_depth_pairs = []
@@ -757,7 +768,10 @@ def bind_batch_frame_callback(depth_model, side_model, segment_pts, args):
 
                 frames = [postprocess_image(left_eyes[i], right_eyes[i], args)
                           for i in range(left_eyes.shape[0])]
-                results += [VU.to_frame(frame, use_16bit=use_16bit) for frame in frames]
+                if gpu_encode:
+                    results += frames  # keep as GPU tensors
+                else:
+                    results += [VU.to_frame(frame, use_16bit=use_16bit) for frame in frames]
 
         return results
 
@@ -832,6 +846,7 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
     pts_queue = []
     depth_model.reset()
     use_16bit = VU.pix_fmt_requires_16bit(args.pix_fmt)
+    gpu_encode = VU.can_gpu_encode() and VU._is_nvenc_codec(args.video_codec)
 
     def _postprocess(depth_list, flush=False):
         results = []
@@ -841,7 +856,10 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
                 _, pts = src_queue.pop(0)
                 if pts in segment_pts:
                     out[0, 0:8, :] = 1.0
-                results.append(VU.to_frame(out, use_16bit=use_16bit))
+                if gpu_encode:
+                    results.append(out)
+                else:
+                    results.append(VU.to_frame(out, use_16bit=use_16bit))
         else:
             for depths in chunks(depth_list, args.batch_size):
                 depths = torch.stack(depths)
@@ -856,14 +874,20 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
                 if left_eyes is not None:
                     frames = [postprocess_image(left_eyes[i], right_eyes[i], args)
                               for i in range(left_eyes.shape[0])]
-                    results += [VU.to_frame(frame, use_16bit=use_16bit) for frame in frames]
+                    if gpu_encode:
+                        results += frames
+                    else:
+                        results += [VU.to_frame(frame, use_16bit=use_16bit) for frame in frames]
 
         if flush and hasattr(side_model, "flush"):
             left_eyes, right_eyes = side_model.flush(enable_amp=not args.disable_amp)
             if left_eyes is not None:
                 for left_eye, right_eye in zip(left_eyes, right_eyes):
                     out = postprocess_image(left_eye, right_eye, args)
-                    results.append(VU.to_frame(out, use_16bit=use_16bit))
+                    if gpu_encode:
+                        results.append(out)
+                    else:
+                        results.append(VU.to_frame(out, use_16bit=use_16bit))
 
         return results
 
@@ -891,6 +915,11 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
 
         return _postprocess(depth_list)
 
+    def _to_output_frames(results):
+        if gpu_encode:
+            return results  # already tensors or frames from _postprocess
+        return [VU.to_frame(new_frame, use_16bit=use_16bit) for new_frame in results]
+
     @torch.inference_mode()
     def frame_callback(frame):
         if frame is None:
@@ -903,7 +932,7 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
                 edge_dilation=args.edge_dilation,
                 depth_aa=args.depth_aa)
             results += _postprocess(depth_list, flush=True)
-            return [VU.to_frame(new_frame, use_16bit=use_16bit) for new_frame in results]
+            return _to_output_frames(results)
 
         frame_hwc = torch.from_numpy(VU.to_ndarray(frame))
         batch_queue.append(frame_hwc)
@@ -911,7 +940,7 @@ def bind_vda_frame_callback(depth_model, side_model, segment_pts, args):
 
         if len(batch_queue) == args.batch_size:
             results = _batch_infer()
-            return [VU.to_frame(new_frame, use_16bit=use_16bit) for new_frame in results]
+            return _to_output_frames(results)
         else:
             return None
 

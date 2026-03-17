@@ -109,6 +109,34 @@ def has_nvenc():
             "hevc_nvenc" in av.codec.codecs_available)
 
 
+def _is_nvenc_codec(codec):
+    return codec in {"h264_nvenc", "hevc_nvenc"}
+
+
+_DLPACK_AVAILABLE = None
+
+
+def has_dlpack():
+    """Check if PyAV supports DLPack (zero-copy GPU frame transfer)."""
+    global _DLPACK_AVAILABLE
+    if _DLPACK_AVAILABLE is None:
+        try:
+            _DLPACK_AVAILABLE = (hasattr(av.VideoFrame, "from_dlpack") and
+                                 hasattr(av.VideoFrame(16, 16, "nv12"), "__dlpack__"))
+        except Exception:
+            _DLPACK_AVAILABLE = False
+    return _DLPACK_AVAILABLE
+
+
+def has_cuvid():
+    return "h264_cuvid" in av.codec.codecs_available
+
+
+def can_gpu_encode():
+    """Check if zero-copy GPU encoding path is available (DLPack + NVENC)."""
+    return has_dlpack() and has_nvenc() and torch.cuda.is_available()
+
+
 def get_fps(stream):
     return stream.guessed_rate
 
@@ -277,6 +305,138 @@ def pix_fmt_requires_16bit(pix_fmt):
         "yuv444p16le",
         "gbrp16le", "gbrp12le", "gbrp10le", "rgb48le",
     }
+
+
+# --- GPU-side color conversion for DLPack zero-copy encode ---
+# BT.709 coefficients (ITU-R BT.709-6)
+_BT709_KR = 0.2126
+_BT709_KG = 0.7152
+_BT709_KB = 0.0722
+# BT.601 coefficients (ITU-R BT.601-7)
+_BT601_KR = 0.299
+_BT601_KG = 0.587
+_BT601_KB = 0.114
+
+
+def _get_yuv_coefficients(colorspace_value):
+    """Get YCbCr coefficients for the given colorspace."""
+    if colorspace_value in {Colorspace.ITU601.value, COLORSPACE_SMPTE170M}:
+        return _BT601_KR, _BT601_KG, _BT601_KB
+    else:
+        # Default to BT.709 (HD/4K content)
+        return _BT709_KR, _BT709_KG, _BT709_KB
+
+
+def rgb_to_nv12_gpu(rgb_tensor, colorspace_value=None, tv_range=True):
+    """Convert RGB float32 CHW tensor to NV12 planes on GPU.
+
+    Args:
+        rgb_tensor: (3, H, W) float32 tensor in [0, 1] range on CUDA.
+        colorspace_value: ITU colorspace value (BT.709 or BT.601).
+        tv_range: If True, output limited range (Y: 16-235, UV: 16-240).
+                  If False, output full range (0-255).
+
+    Returns:
+        (y_plane, uv_plane): uint8 GPU tensors for VideoFrame.from_dlpack().
+    """
+    kr, kg, kb = _get_yuv_coefficients(colorspace_value)
+    r, g, b = rgb_tensor[0], rgb_tensor[1], rgb_tensor[2]
+
+    # RGB -> YCbCr
+    y = kr * r + kg * g + kb * b
+    cb = (b - y) / (2.0 * (1.0 - kb))
+    cr = (r - y) / (2.0 * (1.0 - kr))
+
+    if tv_range:
+        # Limited range: Y [16, 235], Cb/Cr [16, 240]
+        y_plane = (y.clamp(0.0, 1.0) * 219.0 + 16.0).round().to(torch.uint8)
+        cb = (cb * 224.0 + 128.0).clamp(16.0, 240.0)
+        cr = (cr * 224.0 + 128.0).clamp(16.0, 240.0)
+    else:
+        # Full range: Y [0, 255], Cb/Cr [0, 255]
+        y_plane = (y.clamp(0.0, 1.0) * 255.0).round().to(torch.uint8)
+        cb = (cb * 255.0 + 128.0).clamp(0.0, 255.0)
+        cr = (cr * 255.0 + 128.0).clamp(0.0, 255.0)
+
+    # Subsample chroma 4:2:0 (average 2x2 blocks)
+    h, w = y_plane.shape
+    h2, w2 = h // 2 * 2, w // 2 * 2
+    cb_sub = cb[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(dim=(1, 3))
+    cr_sub = cr[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(dim=(1, 3))
+
+    cb_sub = cb_sub.round().to(torch.uint8)
+    cr_sub = cr_sub.round().to(torch.uint8)
+
+    # Interleave Cb/Cr into NV12 UV plane
+    uv_plane = torch.stack([cb_sub, cr_sub], dim=-1).reshape(h2 // 2, w2)
+
+    return y_plane, uv_plane
+
+
+def rgb_to_p010_gpu(rgb_tensor, colorspace_value=None, tv_range=True):
+    """Convert RGB float32 CHW tensor to P010 (10-bit NV12) planes on GPU.
+
+    P010 stores 10-bit values in the upper bits of uint16.
+
+    Returns:
+        (y_plane, uv_plane): uint16 GPU tensors for VideoFrame.from_dlpack().
+    """
+    kr, kg, kb = _get_yuv_coefficients(colorspace_value)
+    r, g, b = rgb_tensor[0], rgb_tensor[1], rgb_tensor[2]
+
+    y = kr * r + kg * g + kb * b
+    cb = (b - y) / (2.0 * (1.0 - kb))
+    cr = (r - y) / (2.0 * (1.0 - kr))
+
+    if tv_range:
+        y_val = (y.clamp(0.0, 1.0) * 219.0 + 16.0).clamp(0.0, 255.0)
+        cb_val = (cb * 224.0 + 128.0).clamp(16.0, 240.0)
+        cr_val = (cr * 224.0 + 128.0).clamp(16.0, 240.0)
+    else:
+        y_val = y.clamp(0.0, 1.0) * 255.0
+        cb_val = (cb * 255.0 + 128.0).clamp(0.0, 255.0)
+        cr_val = (cr * 255.0 + 128.0).clamp(0.0, 255.0)
+
+    # P010: 10-bit values stored in upper 10 bits of uint16 (shift left by 6)
+    y_plane = (y_val * 4.0).round().to(torch.uint16) << 6
+
+    h, w = y_plane.shape
+    h2, w2 = h // 2 * 2, w // 2 * 2
+    cb_sub = cb_val[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(dim=(1, 3))
+    cr_sub = cr_val[:h2, :w2].reshape(h2 // 2, 2, w2 // 2, 2).mean(dim=(1, 3))
+
+    cb_sub = (cb_sub * 4.0).round().to(torch.uint16) << 6
+    cr_sub = (cr_sub * 4.0).round().to(torch.uint16) << 6
+
+    uv_plane = torch.stack([cb_sub, cr_sub], dim=-1).reshape(h2 // 2, w2)
+
+    return y_plane, uv_plane
+
+
+def from_tensor_gpu(x, pix_fmt="nv12", colorspace_value=None, tv_range=True):
+    """Convert GPU tensor to VideoFrame via DLPack (zero-copy on GPU).
+
+    Performs RGB -> YUV conversion on GPU and creates a VideoFrame
+    without any GPU<->CPU memory transfer.
+
+    Args:
+        x: (3, H, W) float32 tensor in [0, 1] on CUDA.
+        pix_fmt: Target pixel format ("nv12" or "p010le").
+        colorspace_value: Colorspace for YUV matrix selection.
+        tv_range: Use TV range (limited) or PC range (full).
+
+    Returns:
+        av.VideoFrame on GPU via DLPack.
+    """
+    if pix_fmt in {"nv12", "yuv420p"}:
+        y, uv = rgb_to_nv12_gpu(x, colorspace_value=colorspace_value, tv_range=tv_range)
+    elif pix_fmt == "p010le":
+        y, uv = rgb_to_p010_gpu(x, colorspace_value=colorspace_value, tv_range=tv_range)
+    else:
+        # Unsupported pix_fmt for GPU path, fall back to CPU
+        return from_tensor(x, use_16bit=pix_fmt_requires_16bit(pix_fmt))
+
+    return av.VideoFrame.from_dlpack((y, uv))
 
 
 def _print_len(stream):
@@ -506,6 +666,7 @@ class VideoOutputConfig():
             reformatter=lambda frame: frame,
             source_color_range=None,
             output_colorspace=None,
+            gpu_encode=False,
         )
 
     def __repr__(self):
@@ -890,6 +1051,11 @@ def configure_video_codec(config):
     if config.video_codec in {"h264_nvenc", "hevc_nvenc"}:
         if config.pix_fmt == "yuv420p10le":
             config.pix_fmt = "p010le"
+        # When GPU encode path is available, use NV12/P010 (semi-planar)
+        # which avoids GPU->CPU transfer via DLPack
+        if can_gpu_encode():
+            if config.pix_fmt == "yuv420p":
+                config.pix_fmt = "nv12"
 
 
 def make_temporary_file_path(output_path):
@@ -1021,6 +1187,26 @@ def process_video(input_path, output_path,
     video_output_stream.options = config.options
     rgb24_options = config.state["rgb24_options"]
     reformatter = config.state["reformatter"]
+
+    # GPU encode path: when callbacks return GPU tensors, convert on GPU
+    # and skip the CPU reformatter entirely
+    gpu_encode = (can_gpu_encode() and _is_nvenc_codec(config.video_codec) and
+                  config.pix_fmt in {"nv12", "p010le"})
+    config.state["gpu_encode"] = gpu_encode
+    if gpu_encode:
+        _cpu_reformatter = reformatter
+        _gpu_pix_fmt = config.pix_fmt
+        _gpu_colorspace = config.state.get("output_colorspace", None)
+        _gpu_tv_range = (config.colorspace.endswith("-tv") if config.colorspace
+                         and config.colorspace not in {"auto", "copy", "unspecified"} else True)
+
+        def reformatter(item):
+            if torch.is_tensor(item) and item.is_cuda:
+                return from_tensor_gpu(item, pix_fmt=_gpu_pix_fmt,
+                                       colorspace_value=_gpu_colorspace,
+                                       tv_range=_gpu_tv_range)
+            # CPU frame fallback
+            return _cpu_reformatter(item)
 
     def input_reformatter(frame):
         use_hdr2sdr = (frame.colorspace == COLORSPACE_BT2020 and
@@ -1665,7 +1851,19 @@ class FrameCallbackPool():
         if self.postprocess_callback is not None:
             frames = self.postprocess_callback(frames)
 
-        return [to_frame(frame, use_16bit=self.use_16bit) for frame in frames] if frames is not None else []
+        if frames is None:
+            return []
+        # When gpu_encode is active, frames may be GPU tensors that should
+        # be passed through to the smart reformatter in process_video.
+        # to_frame handles both tensors and VideoFrames, but we skip it
+        # for GPU tensors to avoid unnecessary GPU->CPU transfer.
+        results = []
+        for frame in frames:
+            if torch.is_tensor(frame) and frame.is_cuda and can_gpu_encode():
+                results.append(frame)  # pass through for GPU reformatter
+            else:
+                results.append(to_frame(frame, use_16bit=self.use_16bit))
+        return results
 
     def submit(self, *args):
         if self.preprocess_callback is not None:
